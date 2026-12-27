@@ -81,3 +81,41 @@ def test_index_folder_skips_duplicates_and_bad_files(isolated):
 
 def test_search_needs_a_query():
     assert client.get("/search").status_code == 422
+
+
+def test_ui_and_status_endpoints(isolated):
+    ui = client.get("/")
+    assert ui.status_code == 200
+    assert "AI PDF Chatbot" in ui.text
+
+    status = client.get("/status")
+    assert status.status_code == 200
+    body = status.json()
+    assert body["status"] == "healthy"
+    assert "backend" in body
+    assert body["document_count"] == 0
+
+
+def test_chat_and_page_inspection_flow(isolated):
+    path = isolated / "report.pdf"
+    make_pdf(path, [PAGE_ONE, PAGE_TWO])
+    doc_id = upload(path).json()["doc_id"]
+
+    chat_res = client.post(
+        "/chat",
+        json={"question": "What does quartz jazz quiz refer to?", "top_k": 2},
+    )
+    assert chat_res.status_code == 200
+    chat_body = chat_res.json()
+    assert chat_body["answer"]
+    assert len(chat_body["citations"]) >= 1
+    assert chat_body["citations"][0]["page_number"] == 1
+
+    page_res = client.get(f"/documents/{doc_id}/pages/1")
+    assert page_res.status_code == 200
+    assert page_res.json()["page_count"] == 2
+    assert "quartz" in page_res.json()["text"].lower()
+
+    pdf_res = client.get(f"/documents/{doc_id}/file")
+    assert pdf_res.status_code == 200
+    assert pdf_res.headers["content-type"] == "application/pdf"

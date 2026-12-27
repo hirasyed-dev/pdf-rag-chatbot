@@ -50,3 +50,16 @@ def extract_pages(pdf_path: str) -> list[dict]:
         )
 
     return pages
+
+
+def extract_single_page(pdf_path: str, page_number: int) -> str:
+    """Extract plain text for a single 1-indexed page from a PDF."""
+    doc = fitz.open(pdf_path)
+    try:
+        if page_number < 1 or page_number > doc.page_count:
+            raise PDFValidationError(
+                f"Page {page_number} is out of range (1-{doc.page_count})."
+            )
+        return doc[page_number - 1].get_text("text").strip()
+    finally:
+        doc.close()

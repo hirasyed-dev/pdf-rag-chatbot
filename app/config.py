@@ -3,7 +3,7 @@ import os
 
 from dotenv import load_dotenv
 
-load_dotenv(override=True)
+load_dotenv()
 
 DATA_DIR = os.getenv("DATA_DIR", "data")
 UPLOAD_DIR = os.path.join(DATA_DIR, "uploads")
@@ -16,17 +16,13 @@ LIBRARY_DIR = os.getenv("LIBRARY_DIR", os.path.join(DATA_DIR, "library"))
 # Local embedding model (runs on your own machine, no API cost)
 EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL", "BAAI/bge-small-en-v1.5")
 
-# LLM (Gemini). The key lives ONLY in the .env file, never in the code.
-LLM_API_KEY = os.getenv("LLM_API_KEY", "")
-# Leave empty to auto-pick the newest stable Gemini "flash" model for your key
-LLM_MODEL = os.getenv("LLM_MODEL", "")
+# Optional LLM configuration for generative RAG answers (falls back to extractive RAG if unset)
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
+OPENAI_BASE_URL = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1")
+OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
 
-# Passages scoring below this are treated as unrelated, and no LLM call is made.
-# Tuned later with the 20-question benchmark.
-MIN_SCORE = float(os.getenv("MIN_SCORE", "0.35"))
-SEARCH_MODE = os.getenv("SEARCH_MODE", "hybrid")  # "hybrid" or "semantic"
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
 
-# How much the model "thinks" before answering. "minimal" makes answers much faster.
-# Allowed: minimal, low, medium, high, or empty to use the model's default.
-# If the chosen model does not accept it, the app retries without it automatically.
-LLM_THINKING = os.getenv("LLM_THINKING", "minimal")
+OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
+OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "")

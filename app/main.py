@@ -1,62 +1,81 @@
 import hashlib
 import os
 import time
-import json
-import threading
-from contextlib import asynccontextmanager
-from typing import Literal
+from pathlib import Path
 
 from fastapi import FastAPI, File, HTTPException, Query, UploadFile
-from fastapi.responses import StreamingResponse
 from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from app import config, db, rag, vector_store
 from app.ingest import file_hash, ingest_pdf
-from app.llm import LLMError
-from app.pdf_utils import PDFValidationError, validate_upload
+from app.pdf_utils import PDFValidationError, extract_single_page, validate_upload
 
-def _warm_up() -> None:
-    """Load the embedding model in the background so the first question is not slow."""
-    try:
-        from app.embeddings import get_model
+STATIC_DIR = Path(__file__).resolve().parent / "static"
 
-        get_model()
-    except Exception:
-        pass  # it will simply load on first use instead
-
-
-@asynccontextmanager
-async def lifespan(_app):
-    threading.Thread(target=_warm_up, daemon=True).start()
-    yield
-
-
-app = FastAPI(title="AI PDF Chatbot", version="4.0", lifespan=lifespan)
+app = FastAPI(title="AI PDF Chatbot", version="3.0")
+if STATIC_DIR.exists():
+    app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 
 class ChatTurn(BaseModel):
-    role: Literal["user", "assistant"]
+    role: str
     content: str
 
 
-class AskRequest(BaseModel):
-    question: str = Field(min_length=2, max_length=1000)
-    top_k: int = Field(5, ge=1, le=10)
-    doc_ids: list[str] | None = None  # None = search all documents
-    history: list[ChatTurn] = []  # earlier turns, for follow-up questions
+class ChatRequest(BaseModel):
+    question: str = Field(..., min_length=2, max_length=4000)
+    top_k: int = Field(5, ge=1, le=20)
+    doc_ids: list[str] | None = None
+    page: int | None = Field(None, ge=1)
+    history: list[ChatTurn] = Field(default_factory=list)
 
 
-class FeedbackRequest(BaseModel):
-    question: str = Field(min_length=1, max_length=1000)
-    answer: str = Field(min_length=1, max_length=5000)
-    rating: Literal["up", "down"]
-    comment: str | None = Field(None, max_length=1000)
+def _resolve_pdf_path(doc_id: str) -> tuple[dict, str]:
+    doc = db.get_document(doc_id)
+    if doc is None:
+        raise HTTPException(status_code=404, detail="Document not found.")
+
+    uploaded = os.path.join(config.UPLOAD_DIR, f"{doc_id}.pdf")
+    if os.path.exists(uploaded):
+        return doc, uploaded
+
+    library_candidate = os.path.join(config.LIBRARY_DIR, doc["filename"])
+    if os.path.exists(library_candidate):
+        return doc, library_candidate
+
+    raise HTTPException(
+        status_code=404,
+        detail="Source PDF file is no longer available on disk.",
+    )
+
+
+@app.get("/", include_in_schema=False)
+def serve_ui():
+    index_path = STATIC_DIR / "index.html"
+    if not index_path.exists():
+        return {"message": "AI PDF Chatbot API is running. Visit /docs for API docs."}
+    return FileResponse(str(index_path))
 
 
 @app.get("/health")
 def health_check():
     return {"status": "healthy"}
+
+
+@app.get("/status")
+def system_status():
+    docs = db.list_documents()
+    backend = rag.active_backend()
+    return {
+        "status": "healthy",
+        "backend": backend,
+        "document_count": len(docs),
+        "total_pages": sum(d["page_count"] for d in docs),
+        "total_chunks": sum(d["chunk_count"] for d in docs),
+    }
 
 
 @app.post("/documents")
@@ -131,63 +150,54 @@ async def search_documents(
     top_k: int = Query(5, ge=1, le=20),
     doc_id: list[str] | None = Query(None, description="Limit to these documents"),
     page: int | None = Query(None, ge=1, description="Limit to one page number"),
-    mode: Literal["hybrid", "semantic"] | None = Query(
-        None, description="hybrid = meaning + keywords (default), semantic = meaning only"
-    ),
 ):
-    """Search without any LLM: returns the best passages with page citations."""
+    """Semantic search without any LLM: returns the best passages with page citations."""
     started = time.perf_counter()
-    results = await run_in_threadpool(vector_store.search, q, top_k, doc_id, page, mode)
+    results = await run_in_threadpool(vector_store.search, q, top_k, doc_id, page)
     return {
         "query": q,
-        "mode": mode or config.SEARCH_MODE,
         "took_ms": round((time.perf_counter() - started) * 1000),
         "results": results,
     }
 
 
-@app.post("/ask")
-async def ask_question(request: AskRequest):
-    """Answer a question using only the documents, with page citations.
-    Replies 'Not found in document.' when the documents do not contain the answer."""
-    try:
-        return await run_in_threadpool(
-            rag.answer_question,
-            request.question,
-            request.top_k,
-            request.doc_ids,
-            [turn.model_dump() for turn in request.history],
-        )
-    except LLMError as e:
-        raise HTTPException(status_code=502, detail=str(e))
-
-
-@app.post("/ask/stream")
-def ask_question_stream(request: AskRequest):
-    """Same as /ask, but sent as server-sent events: many {"type": "token"} lines while
-    the answer is written, then one {"type": "final"} line with the checked answer."""
-    def events():
-        try:
-            for event in rag.stream_answer(
-                request.question, request.top_k, request.doc_ids,
-                [turn.model_dump() for turn in request.history],
-            ):
-                yield f"data: {json.dumps(event)}\n\n"
-        except LLMError as e:
-            yield f"data: {json.dumps({'type': 'error', 'detail': str(e)})}\n\n"
-
-    return StreamingResponse(events(), media_type="text/event-stream")
-
-
-@app.post("/feedback")
-def send_feedback(request: FeedbackRequest):
-    """Thumbs up / down for an answer."""
-    feedback_id = db.add_feedback(
-        request.question, request.answer, request.rating, request.comment
+@app.post("/chat")
+async def chat_with_documents(payload: ChatRequest):
+    """Answer a question using retrieved PDF passages and return page-level citations."""
+    history = [turn.model_dump() for turn in payload.history]
+    return await run_in_threadpool(
+        rag.answer_question,
+        payload.question,
+        payload.top_k,
+        payload.doc_ids,
+        payload.page,
+        history,
     )
-    return {"id": feedback_id, "saved": True}
 
 
-@app.get("/feedback/summary")
-def feedback_summary():
-    return db.feedback_summary()
+@app.get("/documents/{doc_id}/file")
+def get_document_file(doc_id: str):
+    """Stream the original PDF inline for the interactive document viewer."""
+    doc, path = _resolve_pdf_path(doc_id)
+    return FileResponse(
+        path,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'inline; filename="{doc["filename"]}"'},
+    )
+
+
+@app.get("/documents/{doc_id}/pages/{page_number}")
+async def get_document_page(doc_id: str, page_number: int):
+    """Return extracted text for a single page so the UI can highlight citations."""
+    doc, path = _resolve_pdf_path(doc_id)
+    try:
+        text = await run_in_threadpool(extract_single_page, path, page_number)
+    except PDFValidationError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return {
+        "doc_id": doc_id,
+        "filename": doc["filename"],
+        "page_number": page_number,
+        "page_count": doc["page_count"],
+        "text": text,
+    }
